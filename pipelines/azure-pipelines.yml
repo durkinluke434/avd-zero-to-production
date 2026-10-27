@@ -1,0 +1,92 @@
+# Section 10.5: plan on every push to main, apply after manual approval.
+#
+# Setup (once):
+#   1. Remote state: rename terraform/backend.tf.example to backend.tf and fill it in.
+#   2. Service connection 'sc-avdlab' (Azure Resource Manager, workload identity federation),
+#      Owner on the lab subscription (Terraform creates role assignments).
+#      Give its identity "Storage Blob Data Contributor" on the state storage account, and
+#      Microsoft Graph Application.Read.All so it can look up the AVD service principal.
+#   3. Variable group 'avdlab' with: AVD_USERS_GROUP_OBJECT_ID, ARM_SUBSCRIPTION_ID.
+#   4. Environment 'avdlab' with an approval check.
+#
+# Microsoft-hosted ubuntu-latest agents already have Terraform installed.
+
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include: [terraform/*, scripts/*, pipelines/*]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: avdlab
+  - name: serviceConnection
+    value: sc-avdlab
+  - name: workingDirectory
+    value: $(System.DefaultWorkingDirectory)/terraform
+
+stages:
+  - stage: Plan
+    jobs:
+      - job: Plan
+        steps:
+          - task: AzureCLI@2
+            displayName: terraform plan
+            inputs:
+              azureSubscription: $(serviceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              workingDirectory: $(workingDirectory)
+              inlineScript: |
+                set -euo pipefail
+                export ARM_USE_OIDC=true
+                export ARM_OIDC_TOKEN="$idToken"
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$(ARM_SUBSCRIPTION_ID)"
+                export TF_VAR_avd_users_group_object_id="$(AVD_USERS_GROUP_OBJECT_ID)"
+
+                terraform version
+                terraform init -input=false
+                terraform fmt -check -recursive
+                terraform validate
+                terraform plan -input=false -out=tfplan
+
+          # Note: the plan file holds sensitive values. Keep this project private.
+          - publish: $(workingDirectory)/tfplan
+            artifact: tfplan
+
+  - stage: Apply
+    dependsOn: Plan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: Apply
+        environment: avdlab
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - download: current
+                  artifact: tfplan
+                - task: AzureCLI@2
+                  displayName: terraform apply
+                  inputs:
+                    azureSubscription: $(serviceConnection)
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    workingDirectory: $(workingDirectory)
+                    inlineScript: |
+                      set -euo pipefail
+                      export ARM_USE_OIDC=true
+                      export ARM_OIDC_TOKEN="$idToken"
+                      export ARM_CLIENT_ID="$servicePrincipalId"
+                      export ARM_TENANT_ID="$tenantId"
+                      export ARM_SUBSCRIPTION_ID="$(ARM_SUBSCRIPTION_ID)"
+
+                      terraform init -input=false
+                      terraform apply -input=false "$(Pipeline.Workspace)/tfplan/tfplan"
