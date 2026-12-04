@@ -1,0 +1,25 @@
+# ============================================================
+# AVD lab - your values
+# ============================================================
+# Copy to terraform.tfvars and edit. This file holds NO secrets:
+# subscription_id and avd_user_group_object_id are passed in by the
+# pipeline from the vg-avd-lab variable group.
+#
+# The pipeline reads terraform.tfvars from the repo, so commit your
+# copy to your OWN (private) repository.
+
+location            = "uksouth"
+prefix              = "avd-lab"
+resource_group_name = "rg-avd-lab-uks"
+
+# Session hosts - check quota for the VM family in your region first
+vm_count = 2
+vm_size  = "Standard_D2s_v6"
+
+# Existing Key Vault created by scripts/01-prerequisites.ps1
+key_vault_name                = "REPLACE-with-your-key-vault-name"
+key_vault_resource_group_name = "rg-avd-secrets-uks"
+admin_password_secret_name    = "avd-local-admin-password"
+
+# Everything else has a working default in variables.tf (image,
+# extension versions, DSC package URL, network ranges, names).

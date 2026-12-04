@@ -1,0 +1,352 @@
+
+# ============================================================
+# Azure Virtual Desktop lab - Terraform deployment
+#
+# Stages:
+#   1. Validate  - fmt, init, validate
+#   2. Plan      - saves a binary plan as a pipeline artifact
+#   3. Apply     - waits for the avd-lab environment approval, then
+#                  applies exactly the saved plan
+#
+# Authentication: workload identity federation (no client secret).
+#
+# Needs the vg-avd-lab variable group (created by the bootstrap) with:
+#   azureServiceConnection, subscriptionId, avdUserGroupObjectId
+#
+# If your repo's default branch is "master", change the trigger below.
+# ============================================================
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - terraform/**
+      - pipelines/azure-pipelines.yml
+
+pr: none
+
+# ------------------------------------------------------------
+# Agent Pool
+# ------------------------------------------------------------
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+# ------------------------------------------------------------
+# Variables
+# ------------------------------------------------------------
+
+variables:
+  - group: vg-avd-lab
+
+  # Use the same tested Terraform version in every stage
+  - name: terraformVersion
+    value: '1.17.2'
+
+  - name: terraformDirectory
+    value: '$(Build.SourcesDirectory)/terraform'
+
+  - name: planArtifactName
+    value: 'avd-terraform-plan'
+
+# ============================================================
+# STAGE 1 - VALIDATE
+# ============================================================
+
+stages:
+  - stage: Validate
+    displayName: '01 - Terraform Validate'
+
+    jobs:
+      - job: ValidateTerraform
+        displayName: 'Validate Terraform configuration'
+
+        steps:
+          - checkout: self
+
+          # Install pinned Terraform version
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform $(terraformVersion)'
+            inputs:
+              terraformVersion: '$(terraformVersion)'
+
+          # Initialise and validate using WIF
+          - task: AzureCLI@2
+            displayName: 'Terraform fmt, init and validate'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              workingDirectory: '$(terraformDirectory)'
+
+              inlineScript: |
+                set -euo pipefail
+
+                # ------------------------------------------
+                # Workload Identity Federation
+                # ------------------------------------------
+
+                export ARM_USE_OIDC=true
+                export ARM_USE_AZUREAD=true
+                export ARM_USE_CLI=false
+
+                export ARM_CLIENT_ID="${servicePrincipalId:?Missing client ID}"
+                export ARM_TENANT_ID="${tenantId:?Missing tenant ID}"
+                export ARM_SUBSCRIPTION_ID="$(subscriptionId)"
+
+                export ARM_OIDC_AZURE_SERVICE_CONNECTION_ID="${AZURESUBSCRIPTION_SERVICE_CONNECTION_ID:?Missing service connection ID}"
+
+                # ------------------------------------------
+                # Authentication diagnostics
+                # ------------------------------------------
+
+                echo "OIDC enabled: $ARM_USE_OIDC"
+                echo "Azure AD backend auth: $ARM_USE_AZUREAD"
+                echo "Azure CLI auth: $ARM_USE_CLI"
+
+                echo "Checking Terraform version"
+                terraform version
+
+                # ------------------------------------------
+                # Format
+                # ------------------------------------------
+
+                echo "Checking Terraform formatting"
+                terraform fmt -check
+
+                # ------------------------------------------
+                # Initialise backend
+                # ------------------------------------------
+
+                echo "Initialising Terraform backend"
+
+                terraform init \
+                  -reconfigure \
+                  -input=false \
+                  -no-color \
+                  -lockfile=readonly
+
+                # ------------------------------------------
+                # Validate
+                # ------------------------------------------
+
+                echo "Validating Terraform configuration"
+                terraform validate -no-color
+
+                echo "Terraform validation completed"
+
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+              SYSTEM_OIDCREQUESTURI: $(System.OidcRequestUri)
+
+  # ==========================================================
+  # STAGE 2 - PLAN
+  # ==========================================================
+
+  - stage: Plan
+    displayName: '02 - Terraform Plan'
+    dependsOn: Validate
+    condition: succeeded()
+
+    jobs:
+      - job: PlanTerraform
+        displayName: 'Generate saved Terraform plan'
+
+        steps:
+          - checkout: self
+
+          # Install matching Terraform version
+          - task: TerraformInstaller@1
+            displayName: 'Install Terraform $(terraformVersion)'
+            inputs:
+              terraformVersion: '$(terraformVersion)'
+
+          # Generate saved Terraform plan
+          - task: AzureCLI@2
+            displayName: 'Terraform init and plan'
+            inputs:
+              azureSubscription: '$(azureServiceConnection)'
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              workingDirectory: '$(terraformDirectory)'
+
+              inlineScript: |
+                set -euo pipefail
+
+                # ------------------------------------------
+                # Workload Identity Federation
+                # ------------------------------------------
+
+                export ARM_USE_OIDC=true
+                export ARM_USE_AZUREAD=true
+                export ARM_USE_CLI=false
+
+                export ARM_CLIENT_ID="${servicePrincipalId:?Missing client ID}"
+                export ARM_TENANT_ID="${tenantId:?Missing tenant ID}"
+                export ARM_SUBSCRIPTION_ID="$(subscriptionId)"
+
+                export ARM_OIDC_AZURE_SERVICE_CONNECTION_ID="${AZURESUBSCRIPTION_SERVICE_CONNECTION_ID:?Missing service connection ID}"
+
+                # ------------------------------------------
+                # Initialise backend
+                # ------------------------------------------
+
+                echo "Checking Terraform version"
+                terraform version
+
+                echo "Initialising Terraform backend"
+
+                terraform init \
+                  -reconfigure \
+                  -input=false \
+                  -no-color \
+                  -lockfile=readonly
+
+                # ------------------------------------------
+                # Generate saved plan
+                # ------------------------------------------
+
+                echo "Generating Terraform plan"
+
+                terraform plan \
+                  -input=false \
+                  -no-color \
+                  -out=tfplan
+
+                echo "Terraform plan created successfully"
+
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+              SYSTEM_OIDCREQUESTURI: $(System.OidcRequestUri)
+
+              # Terraform input variables
+              TF_VAR_subscription_id: $(subscriptionId)
+              TF_VAR_avd_user_group_object_id: $(avdUserGroupObjectId)
+
+          # ----------------------------------------------
+          # Publish saved plan
+          # ----------------------------------------------
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Publish saved Terraform plan'
+            inputs:
+              targetPath: '$(terraformDirectory)/tfplan'
+              artifact: '$(planArtifactName)'
+              publishLocation: 'pipeline'
+
+  # ============================================================
+  # STAGE 3 - APPLY
+  # ============================================================
+
+  - stage: Apply
+    displayName: '03 - Terraform Apply'
+    dependsOn: Plan
+    condition: succeeded()
+
+    jobs:
+      - deployment: DeployAVD
+        displayName: 'Deploy Azure Virtual Desktop'
+
+        # Configure approval in Azure DevOps Environments
+        environment: 'avd-lab'
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+
+                # Disable automatic artifact downloads
+                - download: none
+
+                # Checkout repository
+                - checkout: self
+
+                # Install matching Terraform version
+                - task: TerraformInstaller@1
+                  displayName: 'Install Terraform $(terraformVersion)'
+                  inputs:
+                    terraformVersion: '$(terraformVersion)'
+
+                # ------------------------------------------
+                # Download saved Terraform plan
+                # ------------------------------------------
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: 'Download saved Terraform plan'
+                  inputs:
+                    buildType: 'current'
+                    artifactName: '$(planArtifactName)'
+                    targetPath: '$(terraformDirectory)'
+
+                # ------------------------------------------
+                # Apply the reviewed plan
+                # ------------------------------------------
+
+                - task: AzureCLI@2
+                  displayName: 'Terraform apply saved plan'
+                  inputs:
+                    azureSubscription: '$(azureServiceConnection)'
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    workingDirectory: '$(terraformDirectory)'
+
+                    inlineScript: |
+                      set -euo pipefail
+
+                      # ------------------------------------
+                      # Workload Identity Federation
+                      # ------------------------------------
+
+                      export ARM_USE_OIDC=true
+                      export ARM_USE_AZUREAD=true
+                      export ARM_USE_CLI=false
+
+                      export ARM_CLIENT_ID="${servicePrincipalId:?Missing client ID}"
+                      export ARM_TENANT_ID="${tenantId:?Missing tenant ID}"
+                      export ARM_SUBSCRIPTION_ID="$(subscriptionId)"
+
+                      export ARM_OIDC_AZURE_SERVICE_CONNECTION_ID="${AZURESUBSCRIPTION_SERVICE_CONNECTION_ID:?Missing service connection ID}"
+
+                      # ------------------------------------
+                      # Initialise backend
+                      # ------------------------------------
+
+                      echo "Checking Terraform version"
+                      terraform version
+
+                      echo "Initialising Terraform backend"
+
+                      terraform init \
+                        -reconfigure \
+                        -input=false \
+                        -no-color \
+                        -lockfile=readonly
+
+                      # ------------------------------------
+                      # Verify saved plan
+                      # ------------------------------------
+
+                      echo "Checking saved plan"
+                      test -f tfplan
+
+                      # ------------------------------------
+                      # Apply saved plan
+                      # ------------------------------------
+
+                      echo "Applying approved Terraform plan"
+
+                      terraform apply \
+                        -input=false \
+                        -no-color \
+                        tfplan
+
+                      echo "Terraform apply completed"
+
+                  env:
+                    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                    SYSTEM_OIDCREQUESTURI: $(System.OidcRequestUri)

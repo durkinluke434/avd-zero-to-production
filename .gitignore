@@ -1,0 +1,27 @@
+# Terraform working directories and provider binaries
+**/.terraform/*
+
+# State and saved plans can contain secrets - never commit them
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+
+# Bootstrap inputs (your subscription, project and group IDs)
+terraform/bootstrap/terraform.tfvars
+*.auto.tfvars
+
+# Local overrides and CLI config
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Note: terraform/terraform.tfvars is NOT ignored. The pipeline reads it,
+# and it holds no secrets (subscription and group IDs come from the
+# variable group). Commit it to your own private repo only.
+# Keep the .terraform.lock.hcl files committed.
